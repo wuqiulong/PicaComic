@@ -76,6 +76,10 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
             onAdd: handleAddSource,
             onDelete: delete,
           ),
+          _SliverLocalBuiltInPlugins(
+            onAddLocal: addSource,
+            onDelete: delete,
+          ),
           if (appdata.appSettings.isComicSourceEnabled("picacg"))
             const SliverPicacgSettings(),
           if (appdata.appSettings.isComicSourceEnabled("ehentai"))
@@ -175,18 +179,19 @@ class _ComicSourceSettingsState extends State<ComicSourceSettings> {
       controller.close();
       await ComicSourceParser().parse(res.data!, source.filePath);
       await File(source.filePath).writeAsString(res.data!);
+      await ComicSource.reload();
+      if (ComicSource.find(source.key)?.version ==
+          ComicSource.updates[source.key]) {
+        ComicSource.updates.remove(source.key);
+      }
+      MyApp.updater?.call();
+      StateController.findOrNull(tag: "me_page_sources")?.update();
     } catch (e) {
       if (cancel) return;
       showToast(message: e.toString());
     } finally {
       controller.close();
     }
-    await ComicSource.reload();
-    if (ComicSource.find(source.key)?.version == ComicSource.updates[source.key]) {
-      ComicSource.updates.remove(source.key);
-    }
-    MyApp.updater?.call();
-    StateController.findOrNull(tag: "me_page_sources")?.update();
   }
 
   Widget buildCard(BuildContext context) {
@@ -382,20 +387,29 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
   bool isLoading = false;
 
   void check() async {
+    if (isLoading) return;
     setState(() {
       isLoading = true;
     });
-    var count = await checkComicSourceUpdate();
-    if (count == -1) {
-      showToast(message: "网络错误".tl);
-    } else if (count == 0) {
-      showToast(message: "没有更新".tl);
-    } else {
-      showUpdateDialog();
+    try {
+      var count = await checkComicSourceUpdate();
+      if (!mounted) return;
+      if (count == -1) {
+        showToast(message: "网络错误".tl);
+      } else if (count == 0) {
+        showToast(message: "没有更新".tl);
+      } else {
+        showUpdateDialog();
+      }
+    } catch (e) {
+      showToast(message: e.toString());
+    } finally {
+      if (mounted) {
+        setState(() {
+          isLoading = false;
+        });
+      }
     }
-    setState(() {
-      isLoading = false;
-    });
   }
 
   void showUpdateDialog() async {
@@ -427,19 +441,22 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
       try {
         var shouldUpdate = ComicSource.updates.keys.toList();
         for (var key in shouldUpdate) {
-          var source = ComicSource.find(key)!;
-          _ComicSourceSettingsState.update(source);
+          var source = ComicSource.find(key);
+          if (source == null) continue;
+          await _ComicSourceSettingsState.update(source);
         }
       } catch (e) {
         showToast(message: e.toString());
+      } finally {
+        loadingController.close();
       }
-      loadingController.close();
     }
   }
 
   @override
   Widget build(BuildContext context) {
     return FilledButton.tonalIcon(
+      onPressed: isLoading ? null : check,
       icon: isLoading
           ? const SizedBox(
               width: 18,
@@ -448,7 +465,6 @@ class _CheckUpdatesButtonState extends State<_CheckUpdatesButton> {
             )
           : const Icon(Icons.update),
       label: Text("检查更新".tl),
-      onPressed: check,
     );
   }
 }
@@ -2191,6 +2207,259 @@ class _SliverBuiltInSourcesState extends State<_SliverBuiltInSources> {
   }
 }
 
+class _LocalBuiltInPluginEntry {
+  const _LocalBuiltInPluginEntry({
+    required this.key,
+    required this.name,
+    required this.fileName,
+  });
+
+  final String key;
+  final String name;
+  final String fileName;
+}
+
+const _localBuiltInPlugins = <_LocalBuiltInPluginEntry>[
+  _LocalBuiltInPluginEntry(
+    key: 'pixibb',
+    name: 'PixiBB',
+    fileName: 'pixibb.js',
+  ),
+  _LocalBuiltInPluginEntry(
+    key: 'cosplaytele',
+    name: 'CosplayTele',
+    fileName: 'cosplaytele.js',
+  ),
+  _LocalBuiltInPluginEntry(
+    key: 'hentaiclub',
+    name: '绅士会所',
+    fileName: 'hentaiclub.js',
+  ),
+  _LocalBuiltInPluginEntry(
+    key: 'hentaicosplay',
+    name: 'HentaiCosplay',
+    fileName: 'hentaicosplay.js',
+  ),
+  _LocalBuiltInPluginEntry(
+    key: 'nudecosplay',
+    name: 'NudeCosplay',
+    fileName: 'nudecosplay.js',
+  ),
+  _LocalBuiltInPluginEntry(
+    key: 'xiuren',
+    name: 'XiuRen',
+    fileName: 'xiuren.js',
+  ),
+];
+
+class _SliverLocalBuiltInPlugins extends StatefulWidget {
+  const _SliverLocalBuiltInPlugins({
+    required this.onAddLocal,
+    required this.onDelete,
+  });
+
+  final Future<void> Function(String js, String fileName) onAddLocal;
+  final void Function(ComicSource source) onDelete;
+
+  @override
+  State<_SliverLocalBuiltInPlugins> createState() =>
+      _SliverLocalBuiltInPluginsState();
+}
+
+class _SliverLocalBuiltInPluginsState
+    extends State<_SliverLocalBuiltInPlugins> {
+  String? _busyKey;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkForUpdates();
+  }
+
+  Future<void> _checkForUpdates() async {
+    try {
+      await checkComicSourceUpdate();
+      if (mounted) setState(() {});
+    } catch (e) {
+      LogManager.addLog(LogLevel.error, 'ComicSourceSettings', e.toString());
+    }
+  }
+
+  Future<void> _install(_LocalBuiltInPluginEntry entry) async {
+    if (_busyKey != null || ComicSource.find(entry.key) != null) {
+      return;
+    }
+    setState(() => _busyKey = entry.key);
+    try {
+      final url = await _resolvePluginUrl(entry);
+      final res = await logDio().get<String>(
+        url,
+        options: Options(responseType: ResponseType.plain),
+      );
+      if (!mounted) return;
+      await widget.onAddLocal(res.data!, entry.fileName);
+      showToast(message: '已加入 ${entry.name}'.tl);
+      await _checkForUpdates();
+    } catch (e) {
+      showToast(message: e.toString());
+    } finally {
+      if (mounted) setState(() => _busyKey = null);
+    }
+  }
+
+  Future<void> _update(
+    _LocalBuiltInPluginEntry entry,
+    ComicSource installed,
+  ) async {
+    if (_busyKey != null) return;
+    setState(() => _busyKey = entry.key);
+    try {
+      final url = await _resolvePluginUrl(entry);
+      if (!mounted) return;
+      await _ComicSourceSettingsState.update(installed, url: url);
+      if (mounted) {
+        context
+            .findAncestorStateOfType<_ComicSourceSettingsState>()
+            ?.setState(() {});
+      }
+      await _checkForUpdates();
+    } catch (e) {
+      showToast(message: e.toString());
+    } finally {
+      if (mounted) setState(() => _busyKey = null);
+    }
+  }
+
+  /// 按更新源开关从 GitHub 或 Codeberg 获取插件地址，与常用漫画源保持一致。
+  Future<String> _resolvePluginUrl(_LocalBuiltInPluginEntry entry) async {
+    final repository = kComicSourceRepositoryUrl;
+    try {
+      final response = await logDio().get<String>(
+        '${repository}index.json',
+        options: Options(responseType: ResponseType.plain),
+      );
+      final entries = jsonDecode(response.data!) as List;
+      final item = entries.firstWhereOrNull((e) => e['key'] == entry.key);
+      if (item != null) {
+        final configuredUrl = item['url']?.toString();
+        if (configuredUrl != null && configuredUrl.isURL) {
+          return resolveComicSourceUrl(configuredUrl);
+        }
+        final fileName = item['fileName']?.toString();
+        if (fileName != null && fileName.isNotEmpty) {
+          return Uri.parse(repository).resolve(fileName).toString();
+        }
+      }
+    } catch (_) {
+      // index.json 不可用时回退到仓库根目录下的文件名
+    }
+    return Uri.parse(repository).resolve(entry.fileName).toString();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SliverMainAxisGroup(
+      slivers: [
+        SliverToBoxAdapter(
+          child: ListTile(
+            title: Text('最新可选插件,如要更多请点漫画源列表'.tl),
+            subtitle: Text(
+              '默认不启用，请按需手动加入或移除'.tl,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ),
+        SliverList(
+          delegate: SliverChildBuilderDelegate(
+            (context, index) {
+              final entry = _localBuiltInPlugins[index];
+              final installed = ComicSource.sources.firstWhereOrNull(
+                (source) => source.key == entry.key && !source.isBuiltIn,
+              );
+              final newVersion = ComicSource.updates[entry.key];
+              final hasUpdate = installed != null &&
+                  newVersion != null &&
+                  newVersion != installed.version;
+              final isBusy = _busyKey == entry.key;
+              return ListTile(
+                title: Wrap(
+                  spacing: 16,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(entry.name),
+                        Text(
+                          '当前版本号：${installed?.version ?? '未安装'}',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                    if (hasUpdate) ...[
+                      Text(
+                        '新版本可更新：$newVersion',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.green,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed:
+                            _busyKey != null ? null : () => _update(entry, installed),
+                        child: Text(isBusy ? '更新中'.tl : '更新'.tl),
+                      ).fixHeight(32),
+                    ],
+                  ],
+                ),
+                trailing: FilledButton(
+                  style: installed == null
+                      ? null
+                      : FilledButton.styleFrom(
+                          backgroundColor: Colors.red,
+                          foregroundColor: Colors.white,
+                        ),
+                  onPressed: _busyKey != null
+                      ? null
+                      : () {
+                          if (installed == null) {
+                            _install(entry);
+                          } else {
+                            widget.onDelete(installed);
+                          }
+                        },
+                  child: Text(
+                    isBusy && installed == null
+                        ? '加入中'.tl
+                        : (installed == null ? '加入'.tl : '移除'.tl),
+                  ),
+                ).fixHeight(32),
+              );
+            },
+            childCount: _localBuiltInPlugins.length,
+          ),
+        ),
+        SliverToBoxAdapter(
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(
+                  color: Theme.of(context).colorScheme.outlineVariant,
+                  width: 0.6,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 void _validatePages() {
   var explorePages = appdata.appSettings.explorePages;
   var categoryPages = appdata.appSettings.categoryPages;
@@ -2260,15 +2529,21 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
   void initState() {
     super.initState();
     JmSettings._checkInRevision.addListener(_syncJmCheckIn);
+    JmSettings._domainRevision.addListener(_syncJmDomain);
   }
 
   void _syncJmCheckIn() {
-    if (source.key == 'jm') setState(() {});
+    if (source.key == 'jm' && mounted) setState(() {});
+  }
+
+  void _syncJmDomain() {
+    if (source.key == 'jm' && mounted) setState(() {});
   }
 
   @override
   void dispose() {
     JmSettings._checkInRevision.removeListener(_syncJmCheckIn);
+    JmSettings._domainRevision.removeListener(_syncJmDomain);
     super.dispose();
   }
 
@@ -2413,6 +2688,57 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
         continue;
       }
 
+      // JM domain selection & manual check-in are unified with Dart JmSettings.
+      if (source.key == 'jm' && key == 'refreshDomainsOnStart') {
+        continue;
+      }
+      if (source.key == 'jm' && key == 'apiDomain') {
+        widgets.add(SliverToBoxAdapter(
+          child: ListTile(
+            leading: const Icon(Icons.dns),
+            title: Text("API域名".tl),
+            subtitle: Text(JmNetwork().baseUrl),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () =>
+                JmSettings.showDomainSelector(context, fetchLatest: true),
+          ),
+        ));
+        widgets.add(SliverToBoxAdapter(
+          child: ListTile(
+            leading: const Icon(Icons.language),
+            title: Text("访问域名 (网页端)".tl),
+            subtitle: Text(JmNetwork.webDomain),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () =>
+                JmSettings.showWebDomainSelector(context, fetchLatest: true),
+          ),
+        ));
+        continue;
+      }
+      if (source.key == 'jm' && key == 'refreshDomains') {
+        widgets.add(SliverToBoxAdapter(
+          child: ListTile(
+            leading: const Icon(Icons.update_outlined),
+            title: Text("更新域名列表".tl),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () =>
+                JmSettings.showDomainSelector(context, fetchLatest: true),
+          ),
+        ));
+        continue;
+      }
+      if (source.key == 'jm' && key == 'dailyCheckIn') {
+        widgets.add(SliverToBoxAdapter(
+          child: ListTile(
+            leading: const Icon(Icons.check_circle_outline),
+            title: Text("手动签到".tl),
+            trailing: const Icon(Icons.arrow_right),
+            onTap: () => JmSettings.daily(true),
+          ),
+        ));
+        continue;
+      }
+
       // saveTo == 'data' 时直接读写源数据顶层字段 (与内置哔咔设置页共享)
       bool saveToData = setting['saveTo'] == 'data';
       bool isJmCheckIn = source.key == 'jm' && key == 'dailyCheckInTask';
@@ -2451,7 +2777,9 @@ class _SliverComicSourceState extends State<_SliverComicSource> {
                   ? Icons.update_outlined
                   : key == 'clear_device_info'
                       ? Icons.delete_outline
-                      : Icons.today),
+                      : key == 'dailyCheckIn'
+                          ? Icons.check_circle_outline
+                          : Icons.today),
               title: Text(title),
               trailing: _callbackRunning
                   ? const SizedBox(
@@ -2681,18 +3009,23 @@ class _EditFilePage extends StatefulWidget {
 }
 
 class __EditFilePageState extends State<_EditFilePage> {
-  var current = '';
+  late final TextEditingController _controller;
 
   @override
   void initState() {
     super.initState();
-    current = File(widget.path).readAsStringSync();
+    String initial = '';
+    try {
+      initial = File(widget.path).readAsStringSync();
+    } catch (e) {
+      showToast(message: e.toString());
+    }
+    _controller = TextEditingController(text: initial);
   }
 
   @override
   void dispose() {
-    File(widget.path).writeAsStringSync(current);
-    widget.onExit();
+    _controller.dispose();
     super.dispose();
   }
 
@@ -2704,12 +3037,17 @@ class __EditFilePageState extends State<_EditFilePage> {
         actions: [
           IconButton(
             onPressed: () async {
-              // Save and reload configs
-              await ComicSource.reload();
-              MyApp.updater?.call();
-              StateController.findOrNull(tag: "me_page_sources")?.update();
-              if (context.mounted) {
-                Navigator.pop(context);
+              try {
+                await File(widget.path).writeAsString(_controller.text);
+                await ComicSource.reload();
+                widget.onExit();
+                MyApp.updater?.call();
+                StateController.findOrNull(tag: "me_page_sources")?.update();
+                if (context.mounted) {
+                  Navigator.pop(context);
+                }
+              } catch (e) {
+                showToast(message: e.toString());
               }
             },
             icon: const Icon(Icons.save),
@@ -2723,8 +3061,7 @@ class __EditFilePageState extends State<_EditFilePage> {
               height: 0.6, color: Theme.of(context).colorScheme.outlineVariant),
           Expanded(
             child: TextField(
-              controller: TextEditingController(text: current),
-              onChanged: (value) => current = value,
+              controller: _controller,
               maxLines: null,
               expands: true,
               decoration: const InputDecoration(
